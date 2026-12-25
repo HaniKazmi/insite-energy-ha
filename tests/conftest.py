@@ -108,7 +108,7 @@ def mock_client(view_model):
     #
     # A test may still set `return_value` to shape the payload; honour it rather
     # than let this side_effect silently win, which is the usual Mock surprise.
-    async def _get_data():
+    async def _get_data(*_args, **_kwargs):
         payload = instance.async_get_data.return_value
         if not isinstance(payload, dict):
             payload = view_model

@@ -613,3 +613,13 @@ async def test_renaming_the_entry_does_not_reload(hass, config_entry, mock_clien
         await hass.async_block_till_done()
 
     assert reload.call_count == 0
+
+
+async def test_validate_input_skips_tariff_hydration(hass, mock_client):
+    """Options credential checks throw away the payload and skip hydration."""
+    result = await config_flow.validate_input(
+        hass, {CONF_USERNAME: USERNAME, CONF_PASSWORD: PASSWORD}
+    )
+
+    assert result == {"title": USERNAME}
+    mock_client.async_get_data.assert_awaited_once_with(hydrate_tariffs=False)

@@ -1,6 +1,8 @@
 """Tests for the Insite Energy client."""
 from __future__ import annotations
 
+import asyncio
+import copy
 from http.cookies import SimpleCookie
 import json
 
@@ -21,6 +23,7 @@ from custom_components.insite_energy.const import (
     CHECK_TWO_FACTOR_URL,
     DETAILS_URL,
     LOGIN_URL,
+    MY_ACCOUNT_URL,
     REGISTRATION_LOGIN_URL,
     RESEND_CODE_URL,
     RESEND_ENABLE_URL,
@@ -84,10 +87,17 @@ class FakeResponse:
     fake needs to control that directly.
     """
 
-    def __init__(self, final_url: str, status: int = 200, body: str = "") -> None:
+    def __init__(
+        self,
+        final_url: str,
+        status: int = 200,
+        body: str = "",
+        cookies: dict[str, str] | None = None,
+    ) -> None:
         self.url = URL(final_url)
         self.status = status
         self._body = body
+        self.cookies = cookies or {}
 
     async def text(self) -> str:
         return self._body
@@ -124,6 +134,8 @@ class FakeSession:
         response = queue.pop(0)
         if isinstance(response, Exception):
             raise response
+        if response.cookies:
+            self.cookie_jar.update_cookies(response.cookies)
         return response
 
 
@@ -649,3 +661,347 @@ async def test_the_remember_token_is_sent_unquoted():
     rendered = sent.output(header="", sep=";").strip()
     assert rendered == f"insite_2fa_rb={token}"
     assert '"' not in rendered
+
+
+def unloaded_view_model(view_model: dict) -> dict:
+    """Return a copy shaped like /Customer/Details before tariff hydration."""
+    data = copy.deepcopy(view_model)
+    data["TariffsLoaded"] = False
+    for utility in data["UtilityDetails"]:
+        utility["Rates"] = None
+        utility["StandingChargeValue"] = None
+    return data
+
+
+def loaded_view_model(view_model: dict) -> dict:
+    """Return a copy marked as having hydrated tariffs."""
+    data = copy.deepcopy(view_model)
+    data["TariffsLoaded"] = True
+    return data
+
+
+async def test_cold_login_hydrates_unloaded_tariffs(session, view_model):
+    """A cold login with TariffsLoaded=false visits MyAccount and refetches."""
+    unloaded = unloaded_view_model(view_model)
+    loaded = loaded_view_model(view_model)
+    queue_successful_login(session, unloaded)
+    session.add("GET", MY_ACCOUNT_URL, FakeResponse(MY_ACCOUNT_URL, body="<html></html>"))
+    session.add("GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(loaded)))
+
+    client = InsiteClient(session, "user@example.com", "pw")
+    assert await client.async_get_data() == loaded
+    assert session.requests == [
+        *LOGIN_SEQUENCE,
+        ("GET", MY_ACCOUNT_URL),
+        ("GET", DETAILS_URL),
+    ]
+
+
+async def test_login_redirect_hydrates_unloaded_tariffs(session, view_model):
+    """A login-page redirect with TariffsLoaded=false hydrates on the same session."""
+    unloaded = unloaded_view_model(view_model)
+    loaded = loaded_view_model(view_model)
+    session.add("GET", LOGIN_URL, FakeResponse(DETAILS_URL, body=details_page(unloaded)))
+    session.add("GET", MY_ACCOUNT_URL, FakeResponse(MY_ACCOUNT_URL, body="<html></html>"))
+    session.add("GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(loaded)))
+
+    client = InsiteClient(session, "user@example.com", "pw")
+    assert await client.async_get_data() == loaded
+    assert not client.cookies_changed
+    assert session.requests == [
+        ("GET", LOGIN_URL),
+        ("GET", MY_ACCOUNT_URL),
+        ("GET", DETAILS_URL),
+    ]
+
+
+async def test_warm_fetch_hydrates_unloaded_tariffs(session, view_model):
+    """A warm details fetch hydrates once, then skips MyAccount once loaded."""
+    unloaded = unloaded_view_model(view_model)
+    loaded = loaded_view_model(view_model)
+    queue_successful_login(session, loaded)
+    session.add(
+        "GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(unloaded))
+    )
+    session.add("GET", MY_ACCOUNT_URL, FakeResponse(MY_ACCOUNT_URL, body="<html></html>"))
+    session.add("GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(loaded)))
+    session.add("GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(loaded)))
+
+    client = InsiteClient(session, "user@example.com", "pw")
+    assert await client.async_get_data() == loaded
+    assert await client.async_get_data() == loaded
+    assert await client.async_get_data() == loaded
+    assert session.requests == [
+        *LOGIN_SEQUENCE,
+        ("GET", DETAILS_URL),
+        ("GET", MY_ACCOUNT_URL),
+        ("GET", DETAILS_URL),
+        ("GET", DETAILS_URL),
+    ]
+
+
+async def test_two_factor_completion_hydrates_unloaded_tariffs(session, view_model):
+    """Two-factor completion hydrates unloaded tariffs on the verified session."""
+    unloaded = unloaded_view_model(view_model)
+    loaded = loaded_view_model(view_model)
+    queue_two_factor_request(session)
+    session.add(
+        "POST",
+        TWO_FACTOR_URL,
+        FakeResponse(
+            TWO_FACTOR_URL,
+            body=json.dumps({"IsSuccess": True, "signInStatus": "Success"}),
+        ),
+    )
+    session.add(
+        "POST",
+        REGISTRATION_LOGIN_URL,
+        FakeResponse(REGISTRATION_LOGIN_URL, body=json.dumps({"IsSuccess": True})),
+    )
+    session.add(
+        "GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(unloaded))
+    )
+    session.add("GET", MY_ACCOUNT_URL, FakeResponse(MY_ACCOUNT_URL, body="<html></html>"))
+    session.add("GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(loaded)))
+
+    client = await begin_verification(session)
+    assert await client.async_submit_two_factor("123456") == loaded
+    assert client._authenticated is True
+    assert client.cookies_changed is True
+    assert client._two_factor_key is None
+    assert session.requests[-3:] == [
+        ("GET", DETAILS_URL),
+        ("GET", MY_ACCOUNT_URL),
+        ("GET", DETAILS_URL),
+    ]
+
+
+async def test_two_factor_hydration_failure_keeps_verified_session(session, view_model):
+    """A failed tariff hydration after 2FA still completes verification."""
+    unloaded = unloaded_view_model(view_model)
+    queue_two_factor_request(session)
+    session.add(
+        "POST",
+        TWO_FACTOR_URL,
+        FakeResponse(
+            TWO_FACTOR_URL,
+            body=json.dumps({"IsSuccess": True, "signInStatus": "Success"}),
+        ),
+    )
+    session.add(
+        "POST",
+        REGISTRATION_LOGIN_URL,
+        FakeResponse(REGISTRATION_LOGIN_URL, body=json.dumps({"IsSuccess": True})),
+    )
+    session.add(
+        "GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(unloaded))
+    )
+    session.add("GET", MY_ACCOUNT_URL, FakeResponse(MY_ACCOUNT_URL, status=500))
+
+    client = await begin_verification(session)
+    assert await client.async_submit_two_factor("123456") == unloaded
+    assert client._authenticated is True
+    assert client.cookies_changed is True
+    assert client._two_factor_key is None
+
+
+@pytest.mark.parametrize("tariffs_loaded", [True, None])
+async def test_loaded_or_null_tariffs_skip_my_account(
+    session, view_model, tariffs_loaded
+):
+    """Only an explicit False triggers a visit to /Account/MyAccount."""
+    payload = copy.deepcopy(view_model)
+    payload["TariffsLoaded"] = tariffs_loaded
+    queue_successful_login(session, payload)
+    session.add("GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(payload)))
+
+    client = InsiteClient(session, "user@example.com", "pw")
+    assert await client.async_get_data() == payload
+    assert await client.async_get_data() == payload
+    assert ("GET", MY_ACCOUNT_URL) not in session.requests
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        lambda: FakeResponse(MY_ACCOUNT_URL, status=500, body="error"),
+        lambda: FakeResponse(
+            f"{LOGIN_URL}?ReturnUrl=/Account/MyAccount", body=LOGIN_PAGE
+        ),
+        lambda: aiohttp.ClientConnectionError("boom"),
+        asyncio.TimeoutError,
+    ],
+    ids=["http_500", "redirect_login", "client_error", "timeout"],
+)
+async def test_my_account_failure_falls_back_to_original_view_model(
+    session, view_model, failure
+):
+    """A failing /Account/MyAccount keeps the original payload without refetching."""
+    unloaded = unloaded_view_model(view_model)
+    queue_successful_login(session, unloaded)
+    session.add("GET", MY_ACCOUNT_URL, failure())
+
+    client = InsiteClient(session, "user@example.com", "pw")
+    assert await client.async_get_data() == unloaded
+    assert client._authenticated is True
+    assert session.requests == [*LOGIN_SEQUENCE, ("GET", MY_ACCOUNT_URL)]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        lambda: FakeResponse(DETAILS_URL, status=500, body="error"),
+        lambda: FakeResponse(
+            f"{LOGIN_URL}?ReturnUrl=/Customer/Details", body=LOGIN_PAGE
+        ),
+        lambda: FakeResponse(DETAILS_URL, body="<html>no model</html>"),
+        lambda: FakeResponse(DETAILS_URL, body="var viewModel = {broken;"),
+        lambda: aiohttp.ClientConnectionError("boom"),
+        asyncio.TimeoutError,
+    ],
+    ids=[
+        "http_500",
+        "redirect_login",
+        "missing_view_model",
+        "invalid_json",
+        "client_error",
+        "timeout",
+    ],
+)
+async def test_refetch_failure_falls_back_to_original_view_model(
+    session, view_model, failure
+):
+    """A failing follow-up /Customer/Details keeps the original payload."""
+    unloaded = unloaded_view_model(view_model)
+    queue_successful_login(session, unloaded)
+    session.add("GET", MY_ACCOUNT_URL, FakeResponse(MY_ACCOUNT_URL, body="<html></html>"))
+    session.add("GET", DETAILS_URL, failure())
+
+    client = InsiteClient(session, "user@example.com", "pw")
+    assert await client.async_get_data() == unloaded
+    assert client._authenticated is True
+    assert session.requests == [
+        *LOGIN_SEQUENCE,
+        ("GET", MY_ACCOUNT_URL),
+        ("GET", DETAILS_URL),
+    ]
+
+
+async def test_hydration_still_unloaded_does_not_loop(session, view_model):
+    """If the refetch still says TariffsLoaded=false, return it without retrying."""
+    unloaded = unloaded_view_model(view_model)
+    still_unloaded = copy.deepcopy(unloaded)
+    still_unloaded["CreditAccountBalance"] = "-48.00"
+    queue_successful_login(session, unloaded)
+    session.add("GET", MY_ACCOUNT_URL, FakeResponse(MY_ACCOUNT_URL, body="<html></html>"))
+    session.add(
+        "GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(still_unloaded))
+    )
+
+    client = InsiteClient(session, "user@example.com", "pw")
+    assert await client.async_get_data() == still_unloaded
+    assert session.requests == [
+        *LOGIN_SEQUENCE,
+        ("GET", MY_ACCOUNT_URL),
+        ("GET", DETAILS_URL),
+    ]
+
+
+async def test_hydration_cookie_change_marks_cookies_changed(session, view_model):
+    """Updated affinity or session cookies during hydration get persisted."""
+    unloaded = unloaded_view_model(view_model)
+    loaded = loaded_view_model(view_model)
+    queue_successful_login(session, loaded)
+    session.add(
+        "GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(unloaded))
+    )
+    session.add(
+        "GET",
+        MY_ACCOUNT_URL,
+        FakeResponse(
+            MY_ACCOUNT_URL,
+            body="<html></html>",
+            cookies={"ARRAffinity": "node2"},
+        ),
+    )
+    session.add("GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(loaded)))
+
+    client = InsiteClient(session, "user@example.com", "pw")
+    await client.async_get_data()
+    client.cookies_changed = False
+
+    assert await client.async_get_data() == loaded
+    assert client.cookies_changed is True
+    assert client.dump_cookies()["ARRAffinity"] == "node2"
+
+
+async def test_hydration_failure_does_not_mark_cookies_changed(session, view_model):
+    """Cookies from a failed hydration redirect are not marked for persistence."""
+    unloaded = unloaded_view_model(view_model)
+    loaded = loaded_view_model(view_model)
+    queue_successful_login(session, loaded)
+    session.add(
+        "GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(unloaded))
+    )
+    session.add(
+        "GET",
+        MY_ACCOUNT_URL,
+        FakeResponse(
+            f"{LOGIN_URL}?ReturnUrl=/Account/MyAccount",
+            body=LOGIN_PAGE,
+            cookies={"ASP.NET_SessionId": "anonymous"},
+        ),
+    )
+
+    client = InsiteClient(session, "user@example.com", "pw")
+    await client.async_get_data()
+    client.cookies_changed = False
+
+    assert await client.async_get_data() == unloaded
+    assert client.cookies_changed is False
+
+
+async def test_login_redirect_cookie_change_marks_cookies_changed(session, view_model):
+    """Rotated cookies on a login-page redirect get marked for persistence."""
+    session.add(
+        "GET",
+        LOGIN_URL,
+        FakeResponse(
+            DETAILS_URL,
+            body=details_page(view_model),
+            cookies={"ASP.NET_SessionId": "rotated"},
+        ),
+    )
+
+    client = InsiteClient(session, "user@example.com", "pw")
+    assert await client.async_get_data() == view_model
+    assert client.cookies_changed is True
+    assert client.dump_cookies()["ASP.NET_SessionId"] == "rotated"
+
+
+async def test_hydrate_tariffs_false_skips_my_account_on_all_paths(
+    session, view_model
+):
+    """Credential-only checks can opt out of tariff hydration."""
+    unloaded = unloaded_view_model(view_model)
+
+    # Cold login POST
+    queue_successful_login(session, unloaded)
+    # Warm fetch
+    session.add(
+        "GET", DETAILS_URL, FakeResponse(DETAILS_URL, body=details_page(unloaded))
+    )
+
+    client = InsiteClient(session, "user@example.com", "pw")
+    assert await client.async_get_data(hydrate_tariffs=False) == unloaded
+    assert await client.async_get_data(hydrate_tariffs=False) == unloaded
+    assert ("GET", MY_ACCOUNT_URL) not in session.requests
+
+    # Login redirect
+    redirect_session = FakeSession()
+    redirect_session.add(
+        "GET", LOGIN_URL, FakeResponse(DETAILS_URL, body=details_page(unloaded))
+    )
+    redirect_client = InsiteClient(redirect_session, "user@example.com", "pw")
+    assert await redirect_client.async_get_data(hydrate_tariffs=False) == unloaded
+    assert redirect_session.requests == [("GET", LOGIN_URL)]

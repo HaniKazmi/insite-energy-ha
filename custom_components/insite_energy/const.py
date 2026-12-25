@@ -5,8 +5,10 @@ DOMAIN = "insite_energy"
 BASE_URL = "https://my.insite-energy.co.uk"
 LOGIN_PATH = "/Account/Login"
 DETAILS_PATH = "/Customer/Details"
+MY_ACCOUNT_PATH = "/Account/MyAccount"
 LOGIN_URL = f"{BASE_URL}{LOGIN_PATH}"
 DETAILS_URL = f"{BASE_URL}{DETAILS_PATH}"
+MY_ACCOUNT_URL = f"{BASE_URL}{MY_ACCOUNT_PATH}"
 
 # Two-factor authentication. The portal emails a six digit code and offers to
 # remember the browser for 45 days; the login POST only ever redirects to the

@@ -8,6 +8,12 @@
 # upstream breakage still surfaces — on our timetable rather than mid-PR.
 pytest-homeassistant==2026.11.1
 
+# Transitive via home-assistant-bluetooth==2.0.0 (`habluetooth>=4.0`).
+# habluetooth 10.0 removed `habluetooth.util.recover_adapter`, which
+# pytest-homeassistant 2026.11.1's autouse bluetooth fixture patches on every
+# test setup, breaking collection/setup across the entire suite.
+habluetooth<10
+
 # Used by the pytest --cov flags. Listed so the dependency is declared rather
 # than merely transitive, but deliberately unpinned: the package above pins it
 # to an exact version, so pinning a different one here is unsatisfiable and

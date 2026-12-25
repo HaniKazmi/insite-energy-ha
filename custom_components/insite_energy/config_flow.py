@@ -86,7 +86,9 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     )
     try:
         client = InsiteClient(session, data[CONF_USERNAME], data[CONF_PASSWORD])
-        await client.async_get_data()
+        # Throwaway session: the options flow only checks the credentials and
+        # discards the payload, so paying for tariff hydration here buys nothing.
+        await client.async_get_data(hydrate_tariffs=False)
     finally:
         # HA replaces close() with a warning stub that closes nothing, since
         # the connector is shared. detach() is how you release a session HA

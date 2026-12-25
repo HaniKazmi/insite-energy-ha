@@ -47,6 +47,16 @@ matched against the page with its scripts stripped: every render carries
 `var genericError = '...Please try again later.'`, which otherwise matches every time and
 leaves `InsiteAuthError` unreachable.
 
+The portal lazy-loads tariffs into the server-side ASP.NET session: `/Customer/Details`
+now returns `"TariffsLoaded": false` with null `Rates` and `StandingChargeValue` until
+`/Account/MyAccount` has been visited on the same session (preserving `ASP.NET_SessionId`
+and Azure `ARRAffinity` cookies). When `TariffsLoaded` is `False`, the client issues a
+single `GET /Account/MyAccount` and re-fetches `/Customer/Details` once. Hydration
+failures fall back to the original payload so meter readings are never lost, and the
+coordinator carries forward last-known tariffs for unloaded payloads so transient failures
+do not blank price sensors or produce permanently uncosted spread statistics. Throwaway
+credential checks (`validate_input`) opt out of hydration via `hydrate_tariffs=False`.
+
 ### Two-factor authentication
 
 The portal can require a six digit code, emailed on sign-in. A verified browser is

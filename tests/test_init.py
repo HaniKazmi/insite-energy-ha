@@ -22,7 +22,10 @@ from pytest_homeassistant.common import (
 from custom_components.insite_energy import INITIAL_RETRY_DELAYS, _async_startup_refresh
 from custom_components.insite_energy.api import InsiteApiError
 from custom_components.insite_energy.const import CONF_COOKIES, CONF_WEIGHTS, DOMAIN
-from custom_components.insite_energy.coordinator import InsiteEnergyDataUpdateCoordinator
+from custom_components.insite_energy.coordinator import (
+    InsiteEnergyDataUpdateCoordinator,
+    _carry_forward_tariffs,
+)
 
 from .conftest import COOKIES, USERNAME
 
@@ -645,3 +648,97 @@ async def test_the_cache_is_on_disk_before_the_poll_returns(
 
     # No time travel, no extra block_till_done beyond setup.
     assert any(DOMAIN in key for key in hass_storage)
+
+
+async def test_unloaded_tariffs_carry_forward_previous_rates(
+    hass, config_entry, mock_client, view_model, caplog
+):
+    """A transient hydration failure preserves last-known rates and costs."""
+    calls = []
+    with patch(
+        "custom_components.insite_energy.coordinator.async_publish_spread_statistics",
+        side_effect=lambda hass, previous, current, weights: calls.append(
+            (copy.deepcopy(previous), copy.deepcopy(current))
+        ),
+    ):
+        await setup_entry(hass, config_entry)
+
+        unloaded = copy.deepcopy(view_model)
+        unloaded["TariffsLoaded"] = False
+        for utility in unloaded["UtilityDetails"]:
+            utility["Rates"] = None
+            utility["StandingChargeValue"] = None
+            if utility["ShortName"] == "HH":
+                utility["LastMeterReading"] = "3010.000"
+                utility["MeterReadingDate"] = "2026/08/09 00:00"
+        mock_client.async_get_data.return_value = unloaded
+
+        await hass.data[DOMAIN][config_entry.entry_id].async_refresh()
+        await hass.async_block_till_done()
+
+    assert hass.states.get("sensor.cooling_1566tbc22_rate").state == "0.1467"
+    assert (
+        hass.states.get("sensor.cooling_1566tbc22_standing_charge").state == "0.2453"
+    )
+    assert hass.states.get("sensor.heating_hot_water_11291934_rate").state == "0.1711"
+    assert (
+        hass.states.get("sensor.heating_hot_water_11291934_standing_charge").state
+        == "0.8668"
+    )
+    assert "keeping previous rates" in caplog.text
+
+    _, current = calls[-1]
+    hh = next(u for u in current["UtilityDetails"] if u["ShortName"] == "HH")
+    assert hh["Rates"] == "17.11p"
+    assert hh["StandingChargeValue"] == "86.68p"
+
+
+async def test_loaded_payload_with_null_rates_does_not_carry_forward(
+    hass, config_entry, mock_client, view_model
+):
+    """When TariffsLoaded is True, null rates are honoured instead of masked."""
+    await setup_entry(hass, config_entry)
+
+    cleared = copy.deepcopy(view_model)
+    cleared["TariffsLoaded"] = True
+    for utility in cleared["UtilityDetails"]:
+        utility["Rates"] = None
+        utility["StandingChargeValue"] = None
+    mock_client.async_get_data.return_value = cleared
+
+    await hass.data[DOMAIN][config_entry.entry_id].async_refresh()
+    await hass.async_block_till_done()
+
+    assert hass.states.get("sensor.cooling_1566tbc22_rate").state == "unknown"
+    assert (
+        hass.states.get("sensor.cooling_1566tbc22_standing_charge").state == "unknown"
+    )
+
+
+def test_carry_forward_tariffs_edge_cases(view_model):
+    """Missing prior data, new utilities, and partial fields behave safely."""
+    unloaded = copy.deepcopy(view_model)
+    unloaded["TariffsLoaded"] = False
+    unloaded["UtilityDetails"][0]["Rates"] = None
+    unloaded["UtilityDetails"][0]["StandingChargeValue"] = "99.99p"
+    unloaded["UtilityDetails"].append(
+        {
+            "Name": "Electricity",
+            "ShortName": "EL",
+            "Rates": None,
+            "StandingChargeValue": None,
+        }
+    )
+
+    # No previous snapshot: nothing changes.
+    no_prior = copy.deepcopy(unloaded)
+    _carry_forward_tariffs(None, no_prior)
+    assert no_prior["UtilityDetails"][0]["Rates"] is None
+
+    # Partial fields: only the missing field is filled, existing value kept,
+    # and unknown utility stays None.
+    _carry_forward_tariffs(view_model, unloaded)
+    assert unloaded["UtilityDetails"][0]["Rates"] == "14.67p"
+    assert unloaded["UtilityDetails"][0]["StandingChargeValue"] == "99.99p"
+    assert unloaded["UtilityDetails"][2]["Rates"] is None
+    assert unloaded["UtilityDetails"][2]["StandingChargeValue"] is None

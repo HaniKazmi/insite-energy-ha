@@ -26,8 +26,50 @@ from .const import (
     STORAGE_VERSION,
 )
 from .statistics import async_publish_spread_statistics
+from .util import utility_key
 
 _LOGGER = logging.getLogger(__name__)
+
+_TARIFF_FIELDS = ("Rates", "StandingChargeValue")
+
+
+def _carry_forward_tariffs(previous: dict | None, current: dict) -> None:
+    """Keep the previous poll's tariffs when hydration left them unloaded.
+
+    When /Account/MyAccount fails transiently, /Customer/Details still returns
+    fresh meter readings with `TariffsLoaded: false` and null rates. Leaving
+    those nulls in place drops price sensors to unknown and makes statistics.py
+    publish energy without cost (which is never backfilled). Only carrying
+    forward on an explicit `TariffsLoaded: false` avoids masking a genuinely
+    cleared tariff on a loaded payload.
+    """
+    if not previous or current.get("TariffsLoaded") is not False:
+        return
+
+    prior_by_key = {
+        utility_key(u): u
+        for u in (previous.get("UtilityDetails") or [])
+        if u.get("Name")
+    }
+    carried: list[str] = []
+    for utility in current.get("UtilityDetails") or []:
+        if not utility.get("Name"):
+            continue
+        if (prior := prior_by_key.get(utility_key(utility))) is None:
+            continue
+        restored = False
+        for field in _TARIFF_FIELDS:
+            if utility.get(field) is None and prior.get(field) is not None:
+                utility[field] = prior[field]
+                restored = True
+        if restored:
+            carried.append(str(utility["Name"]))
+
+    if carried:
+        _LOGGER.warning(
+            "Tariffs were not loaded on this poll; keeping previous rates for %s",
+            ", ".join(carried),
+        )
 
 
 def async_get_cache_store(hass: HomeAssistant, entry_id: str) -> Store:
@@ -163,6 +205,8 @@ class InsiteEnergyDataUpdateCoordinator(DataUpdateCoordinator):
 
         if self.client.cookies_changed:
             self._async_store_cookies()
+
+        _carry_forward_tariffs(self.data, view_model)
 
         view_model[LAST_POLL_KEY] = dt_util.utcnow()
         view_model[CACHE_ACCOUNT_KEY] = self.username

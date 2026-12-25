@@ -18,6 +18,8 @@ from .const import (
     DETAILS_URL,
     LOGIN_PATH,
     LOGIN_URL,
+    MY_ACCOUNT_PATH,
+    MY_ACCOUNT_URL,
     REGISTRATION_LOGIN_URL,
     REQUEST_TIMEOUT,
     RESEND_CODE_URL,
@@ -112,8 +114,9 @@ class InsiteClient:
         # Set while a verification is in flight, holding the verify page's own
         # key. Cleared once a code is accepted.
         self._two_factor_key: str | None = None
-        # Raised when a login has put a cookie in the jar that is worth keeping
-        # across restarts. The coordinator clears it once it has written them.
+        # Raised when a login, redirect, or tariff hydration has put a new or
+        # updated cookie in the jar that is worth keeping across restarts. The
+        # coordinator clears it once it has written them.
         self.cookies_changed = False
 
     def load_cookies(self, cookies: dict[str, str]) -> None:
@@ -127,16 +130,20 @@ class InsiteClient:
         self._session.cookie_jar.update_cookies(cookies, URL(BASE_URL))
         _LOGGER.debug("Restored %d cookies for %s", len(cookies), self._username)
 
+    def _cookie_snapshot(self) -> dict[str, str]:
+        """Return current cookie values without logging them."""
+        return {cookie.key: cookie.value for cookie in self._session.cookie_jar}
+
     def dump_cookies(self) -> dict[str, str]:
         """Return the jar's cookies, for keeping across restarts."""
-        cookies = {cookie.key: cookie.value for cookie in self._session.cookie_jar}
+        cookies = self._cookie_snapshot()
         # Names only: which cookie carries the 45 day browser trust is not
         # documented, so seeing the set is how a failure to stay verified gets
         # diagnosed.
         _LOGGER.debug("Keeping cookies: %s", sorted(cookies))
         return cookies
 
-    async def async_get_data(self) -> dict:
+    async def async_get_data(self, *, hydrate_tariffs: bool = True) -> dict:
         """Return the account viewModel.
 
         Raises:
@@ -149,14 +156,18 @@ class InsiteClient:
                 # so fall through to a login rather than getting stuck
                 # re-issuing a request that will keep failing.
                 try:
-                    if (view_model := await self._async_fetch_details()) is not None:
+                    if (
+                        view_model := await self._async_fetch_details(
+                            hydrate_tariffs=hydrate_tariffs
+                        )
+                    ) is not None:
                         return view_model
                     _LOGGER.debug("Session no longer valid, logging in again")
                 except InsiteApiError as err:
                     _LOGGER.debug("Session unusable (%s), logging in again", err)
                 self._authenticated = False
 
-            return await self._async_login()
+            return await self._async_login(hydrate_tariffs=hydrate_tariffs)
         except asyncio.TimeoutError as err:
             self._authenticated = False
             raise InsiteApiError("Timed out talking to Insite Energy") from err
@@ -164,10 +175,10 @@ class InsiteClient:
             self._authenticated = False
             raise InsiteApiError(f"Error talking to Insite Energy: {err}") from err
 
-    async def _async_fetch_details(self) -> dict | None:
-        """Fetch the details page using the existing session cookie.
+    async def _async_get_details(self) -> dict | None:
+        """Fetch /Customer/Details once without tariff hydration.
 
-        Returns None if the session has expired and a login is needed.
+        Returns None if the session has expired or the page has no viewModel.
         """
         async with self._session.get(DETAILS_URL, **self._request_kwargs) as response:
             if response.status != 200:
@@ -181,8 +192,86 @@ class InsiteClient:
 
         return _parse_view_model(content)
 
-    async def _async_login(self) -> dict:
+    async def _async_hydrate_tariffs(self, view_model: dict) -> dict:
+        """Load tariffs into the server-side session when the portal defers them.
+
+        The portal now returns `TariffsLoaded: false` on /Customer/Details until
+        /Account/MyAccount is visited on the same ASP.NET session. Failures here
+        fall back to the original viewModel so meter readings are never lost.
+        """
+        if view_model.get("TariffsLoaded") is not False:
+            return view_model
+
+        cookies_before = self._cookie_snapshot()
+        try:
+            async with self._session.get(
+                MY_ACCOUNT_URL, **self._request_kwargs
+            ) as response:
+                if response.status != 200:
+                    _LOGGER.warning(
+                        "Failed to load tariffs from %s (Status: %s); "
+                        "keeping unloaded account data",
+                        MY_ACCOUNT_PATH,
+                        response.status,
+                    )
+                    return view_model
+                if not _is_path(response, MY_ACCOUNT_PATH):
+                    _LOGGER.warning(
+                        "Unexpected page %s while loading tariffs from %s; "
+                        "keeping unloaded account data",
+                        response.url.path,
+                        MY_ACCOUNT_PATH,
+                    )
+                    return view_model
+                # Consume the body so the server handler completes and aiohttp
+                # returns the connection cleanly to the session pool.
+                await response.text()
+
+            refreshed = await self._async_get_details()
+        except (InsiteApiError, asyncio.TimeoutError, aiohttp.ClientError) as err:
+            _LOGGER.warning(
+                "Failed to hydrate tariffs via %s (%s); keeping unloaded account data",
+                MY_ACCOUNT_PATH,
+                str(err) or type(err).__name__,
+            )
+            return view_model
+
+        if refreshed is None:
+            _LOGGER.warning(
+                "Refetching %s after %s returned no account data; "
+                "keeping unloaded account data",
+                DETAILS_PATH,
+                MY_ACCOUNT_PATH,
+            )
+            return view_model
+
+        if self._cookie_snapshot() != cookies_before:
+            self.cookies_changed = True
+
+        if refreshed.get("TariffsLoaded") is False:
+            _LOGGER.warning(
+                "Tariffs still marked unloaded after visiting %s", MY_ACCOUNT_PATH
+            )
+        else:
+            _LOGGER.debug("Hydrated tariffs via %s", MY_ACCOUNT_PATH)
+        return refreshed
+
+    async def _async_fetch_details(
+        self, *, hydrate_tariffs: bool = True
+    ) -> dict | None:
+        """Fetch the details page using the existing session cookie.
+
+        Returns None if the session has expired and a login is needed.
+        """
+        if (view_model := await self._async_get_details()) is None:
+            return None
+        if not hydrate_tariffs:
+            return view_model
+        return await self._async_hydrate_tariffs(view_model)
+
+    async def _async_login(self, *, hydrate_tariffs: bool = True) -> dict:
         """Log in. The login response itself carries the viewModel."""
+        cookies_before = self._cookie_snapshot()
         async with self._session.get(LOGIN_URL, **self._request_kwargs) as response:
             if response.status != 200:
                 raise InsiteApiError(
@@ -196,7 +285,11 @@ class InsiteClient:
             if (view_model := _parse_view_model(content)) is None:
                 raise InsiteApiError("Redirected away from the login page")
             self._authenticated = True
-            return view_model
+            if self._cookie_snapshot() != cookies_before:
+                self.cookies_changed = True
+            if not hydrate_tariffs:
+                return view_model
+            return await self._async_hydrate_tariffs(view_model)
 
         token_match = _TOKEN_RE.search(content)
         if not token_match:
@@ -250,7 +343,9 @@ class InsiteClient:
 
         self._authenticated = True
         self.cookies_changed = True
-        return view_model
+        if not hydrate_tariffs:
+            return view_model
+        return await self._async_hydrate_tariffs(view_model)
 
     async def async_start_two_factor(self) -> None:
         """Get a verification code sent, and be ready to accept it.
